@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Retention Radar</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --surface: light-dark(#ffffff, #191919);
+  --text: light-dark(#191919, #efefef);
+  --muted: light-dark(#666666, #9c9c9c);
+  --rule: light-dark(#e6e6e6, #333333);
+  --band: light-dark(#efefef, #2b2b2b);
+  --line: light-dark(#257de0, #338ced);
+  --bad: #dc3c3d;
+}
+* { box-sizing: border-box; }
+body { margin: 0 auto; max-width: 1040px; padding: 32px 20px 64px; background: var(--surface); color: var(--text); font: 15px/1.5 system-ui, sans-serif; }
+h1 { font-size: 22px; margin: 0; }
+h2 { font-size: 16px; margin: 32px 0 8px; }
+p { margin: 4px 0; }
+.muted { color: var(--muted); }
+.filters { display: flex; flex-wrap: wrap; gap: 12px 20px; margin: 24px 0 8px; }
+select, input, button { font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--muted); border-radius: 6px; padding: 6px 10px; }
+:focus-visible { outline: 2px solid var(--line); outline-offset: 2px; }
+#alerts { list-style: none; margin: 0; padding: 0; }
+#alerts li { padding: 12px 0; border-top: 1px solid var(--rule); }
+#alerts b { color: var(--bad); }
+#plot { position: relative; }
+svg { display: block; width: 100%; touch-action: pan-y; }
+svg text { fill: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+#tip { position: absolute; top: 0; pointer-events: none; background: var(--surface); border: 1px solid var(--rule); border-radius: 6px; padding: 8px 10px; font-size: 13px; white-space: nowrap; box-shadow: 0 2px 8px #0002; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 20px; font-size: 13px; color: var(--muted); }
+.legend svg { display: inline-block; width: 20px; height: 12px; vertical-align: -1px; margin-right: 6px; }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; padding: 6px 10px; border-top: 1px solid var(--rule); white-space: nowrap; }
+th:first-child, td:first-child { text-align: left; }
+summary { cursor: pointer; margin-top: 16px; }
+[hidden] { display: none !important; }
+</style>
+<h1>Retention Radar</h1>
+<p class="muted" id="status" role="status">Loading…</p>
+<form id="login" hidden>
+  <p><label>Read key <input type="password" id="key" autocomplete="off"></label> <button>Open</button></p>
+</form>
+<main id="main" hidden>
+  <h2>Drops</h2>
+  <ul id="alerts"></ul>
+  <div class="filters">
+    <label>Players <select id="platform"></select></label>
+    <label>Came back on <select id="window"><option value="1">day 1</option><option value="7">day 7</option><option value="30">day 30</option></select></label>
+  </div>
+  <h2 id="title"></h2>
+  <div class="legend">
+    <span><svg><path d="M0 6h20" stroke="var(--line)" stroke-width="2"/></svg>Came back</span>
+    <span><svg><path d="M0 0h20v12H0z" fill="var(--band)"/><path d="M0 6h20" stroke="var(--muted)" stroke-dasharray="3 3"/></svg>Expected, and the normal range below it</span>
+    <span><svg><path d="M10 11 4 1h12z" fill="var(--bad)"/></svg>Drop</span>
+  </div>
+  <div id="plot" tabindex="0" aria-label="Retention by join day. Use the arrow keys to read each day, or open the table below."><svg id="chart" height="320" aria-hidden="true"></svg><div id="tip" hidden></div></div>
+  <p class="muted" id="read" aria-live="polite"></p>
+  <details><summary>Show as a table</summary><div class="scroll"><table><thead><tr><th>Joined on</th><th>Players</th><th>Came back</th><th>Rate</th><th>Expected</th><th>Drop</th></tr></thead><tbody id="rows"></tbody></table></div></details>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const pct = x => x == null ? '–' : (100 * x).toFixed(1) + '%';
+const day = s => new Date(s + 'T00:00Z').toLocaleDateString('en', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+let key = '', report, days = [], geo, picked = -1;
+
+function el(tag, attrs, text) { // text always goes through textContent: names come from game data
+  const svg = ['path', 'text', 'circle', 'line'].includes(tag);
+  const e = svg ? document.createElementNS('http://www.w3.org/2000/svg', tag) : document.createElement(tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+async function load() {
+  try {
+    const res = await fetch('v1/report', { headers: key ? { Authorization: 'Bearer ' + key } : {} });
+    if (res.status === 401) {
+      $('login').hidden = false; $('main').hidden = true;
+      $('status').textContent = key ? 'That key was not accepted.' : 'Enter the read key to see your data.';
+      return;
+    }
+    if (!res.ok) throw new Error(res.status);
+    report = await res.json();
+  } catch {
+    $('status').textContent = 'Cannot reach the server. Trying again in a minute.';
+    return;
+  }
+  $('login').hidden = true; $('main').hidden = false;
+  $('status').textContent = `${report.players.toLocaleString('en')} players · up to ${new Date(report.now).toLocaleString('en', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'UTC' })} UTC`;
+  const names = [...new Set(report.series.map(s => s.platform))], old = $('platform').value || 'all';
+  $('platform').replaceChildren(...names.map(n => el('option', { value: n }, n === 'all' ? 'all platforms' : n)));
+  $('platform').value = names.includes(old) ? old : 'all';
+  $('alerts').replaceChildren(...(report.alerts.length ? report.alerts.map(a => {
+    const li = el('li', {});
+    li.append(el('b', {}, `▼ ${Math.round(100 * (1 - a.rate / a.expected))}% lower${a.ongoing ? ', still going on' : ''}. `), a.text);
+    return li;
+  }) : [el('li', {}, 'None found. Judging starts once there are 14 complete days with at least 100 new players each.')]));
+  draw();
+}
+
+function draw() {
+  const w = $('window').value, p = $('platform').value;
+  days = (report.series.find(s => s.platform === p && s.window == w) || { days: [] }).days;
+  $('title').textContent = `Share of ${p === 'all' ? '' : p + ' '}players who came back on day ${w}, by the day they joined`;
+  $('rows').replaceChildren(...days.toReversed().map(d => {
+    const tr = el('tr', {});
+    for (const v of [day(d.date), d.joined.toLocaleString('en'), d.returned.toLocaleString('en'), pct(d.returned / d.joined), pct(d.expected), d.drop ? '▼ drop' : '']) tr.append(el('td', {}, v));
+    return tr;
+  }));
+  hide();
+  const svg = $('chart'), W = svg.clientWidth, H = 320, L = 44, R = 12, T = 16, B = 28;
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  svg.replaceChildren();
+  if (!days.length) { svg.append(el('text', { x: L, y: H / 2 }, `No joining day is ${w} days old yet.`)); return; }
+  const t0 = Date.parse(days[0].date), t1 = Date.parse(days.at(-1).date);
+  const top = Math.max(0.05, ...days.map(d => Math.max(d.returned / d.joined, d.expected || 0))) * 1.15;
+  const step = [0.01, 0.02, 0.05, 0.1, 0.2, 0.5].find(s => top / s <= 6) || 0.5;
+  const x = d => t1 === t0 ? (L + W - R) / 2 : L + (Date.parse(d.date) - t0) / (t1 - t0) * (W - L - R);
+  const y = v => T + (1 - v / top) * (H - T - B);
+  for (let v = 0; v <= top; v += step) {
+    svg.append(el('line', { x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: 'var(--rule)' }));
+    svg.append(el('text', { x: L - 8, y: y(v) + 4, 'text-anchor': 'end' }, Math.round(v * 100) + '%'));
+  }
+  const every = Math.ceil(days.length / Math.max(2, Math.floor((W - L) / 90)));
+  days.forEach((d, i) => { if (i % every === 0) svg.append(el('text', { x: x(d), y: H - 8, 'text-anchor': i ? 'middle' : 'start' }, day(d.date))); });
+  const judged = days.filter(d => d.expected != null);
+  const path = (ds, f) => ds.map((d, i) => (i ? 'L' : 'M') + x(d).toFixed(1) + ' ' + y(f(d)).toFixed(1)).join('');
+  if (judged.length) {
+    svg.append(el('path', { d: path(judged, d => d.expected) + path(judged.toReversed(), d => d.low).replace('M', 'L') + 'Z', fill: 'var(--band)' }));
+    svg.append(el('path', { d: path(judged, d => d.expected), fill: 'none', stroke: 'var(--muted)', 'stroke-dasharray': '3 3' }));
+  }
+  svg.append(el('path', { d: path(days, d => d.returned / d.joined), fill: 'none', stroke: 'var(--line)', 'stroke-width': 2, 'stroke-linejoin': 'round' }));
+  for (const d of days) if (d.drop) {
+    const cx = x(d), cy = y(d.returned / d.joined);
+    svg.append(el('path', { d: `M${cx} ${cy + 7}l-7 -12h14z`, fill: 'var(--bad)', stroke: 'var(--surface)', 'stroke-width': 2, 'paint-order': 'stroke' }));
+  }
+  const cross = el('line', { y1: T, y2: H - B, stroke: 'var(--muted)', visibility: 'hidden' });
+  const dot = el('circle', { r: 5, fill: 'var(--line)', stroke: 'var(--surface)', 'stroke-width': 2, visibility: 'hidden' });
+  svg.append(cross, dot);
+  geo = { x, y, cross, dot, W };
+}
+
+function show(i) {
+  if (!days.length) return;
+  picked = Math.max(0, Math.min(days.length - 1, i));
+  const d = days[picked], cx = geo.x(d), rate = d.returned / d.joined, tip = $('tip');
+  for (const a of ['x1', 'x2']) geo.cross.setAttribute(a, cx);
+  geo.dot.setAttribute('cx', cx); geo.dot.setAttribute('cy', geo.y(rate));
+  geo.cross.setAttribute('visibility', 'visible'); geo.dot.setAttribute('visibility', 'visible');
+  tip.replaceChildren(el('b', {}, pct(rate) + (d.drop ? ' ▼ drop' : '')), el('div', { class: 'muted' }, `expected ${pct(d.expected)}`),
+    el('div', { class: 'muted' }, `${day(d.date)} · ${d.joined.toLocaleString('en')} joined`));
+  tip.hidden = false;
+  tip.style.left = Math.max(0, Math.min(geo.W - tip.offsetWidth, cx > geo.W / 2 ? cx - tip.offsetWidth - 12 : cx + 12)) + 'px';
+}
+function hide() {
+  picked = -1; $('tip').hidden = true; $('read').textContent = '';
+  if (geo) { geo.cross.setAttribute('visibility', 'hidden'); geo.dot.setAttribute('visibility', 'hidden'); }
+}
+$('plot').addEventListener('pointermove', e => {
+  if (!days.length) return;
+  const px = e.clientX - $('chart').getBoundingClientRect().left;
+  let best = 0;
+  days.forEach((d, i) => { if (Math.abs(geo.x(d) - px) < Math.abs(geo.x(days[best]) - px)) best = i; });
+  show(best);
+});
+$('plot').addEventListener('pointerleave', hide);
+$('plot').addEventListener('blur', hide);
+$('plot').addEventListener('keydown', e => {
+  const move = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+  if (!move) return;
+  e.preventDefault();
+  show(picked < 0 ? days.length - 1 : picked + move);
+  $('read').textContent = $('tip').innerText.replaceAll('\n', ', ');
+});
+$('platform').onchange = $('window').onchange = draw;
+$('login').onsubmit = e => { e.preventDefault(); key = $('key').value; load(); };
+addEventListener('resize', () => report && draw());
+load();
+setInterval(() => $('login').hidden && load(), 60000);
+</script>
+</html>
